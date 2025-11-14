@@ -1,0 +1,190 @@
+!pip install catboost xgboost lightgbm matplotlib torch scikit-learn
+
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.metrics import accuracy_score, classification_report
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import StackingClassifier
+from catboost import CatBoostClassifier
+from xgboost import XGBClassifier
+from lightgbm import LGBMClassifier
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+
+# -------------------------------
+# 1. Load Dataset
+# -------------------------------
+df = pd.read_csv("/content/weather_classification_data.csv")  # Your path
+
+# -------------------------------
+# 2. Define Features and Target
+# -------------------------------
+categorical_cols = ["Cloud Cover", "Season", "Location"]  # string categorical
+target_col = "Weather Type"
+
+X = df.drop(target_col, axis=1)
+y = df[target_col]
+
+# Encode target
+le_target = LabelEncoder()
+y_encoded = le_target.fit_transform(y)  # 'Sunny','Rainy', etc. -> 0,1,2,3
+
+# -------------------------------
+# 3. Encode categorical features for XGBoost and LightGBM
+# -------------------------------
+X_encoded = X.copy()
+feature_encoders = {}
+for col in categorical_cols:
+    le_col = LabelEncoder()
+    X_encoded[col] = le_col.fit_transform(X_encoded[col])
+    feature_encoders[col] = le_col  # store encoder if needed
+
+# Scale numerical features for NN
+numerical_cols = [col for col in X.columns if col not in categorical_cols]
+scaler = StandardScaler()
+X_scaled = X_encoded.copy()
+X_scaled[numerical_cols] = scaler.fit_transform(X_encoded[numerical_cols])
+
+# -------------------------------
+# 4. Train-Test Split
+# -------------------------------
+X_train_enc, X_test_enc, y_train, y_test = train_test_split(
+    X_scaled, y_encoded, test_size=0.2, random_state=42, stratify=y_encoded
+)
+
+# -------------------------------
+# 5. Define and Train Simple NN Model
+# -------------------------------
+class TabularNN(nn.Module):
+    def __init__(self, input_dim, output_dim):
+        super(TabularNN, self).__init__()
+        self.layers = nn.Sequential(
+            nn.Linear(input_dim, 64),
+            nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Linear(32, output_dim)
+        )
+
+    def forward(self, x):
+        return self.layers(x)
+
+input_dim = X_train_enc.shape[1]
+output_dim = len(np.unique(y_encoded))
+
+# Convert to PyTorch tensors
+X_train_tensor = torch.tensor(X_train_enc.values, dtype=torch.float32)
+y_train_tensor = torch.tensor(y_train, dtype=torch.long)
+X_test_tensor = torch.tensor(X_test_enc.values, dtype=torch.float32)
+y_test_tensor = torch.tensor(y_test, dtype=torch.long)
+
+train_dataset = TensorDataset(X_train_tensor, y_train_tensor)
+train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True)
+
+# Initialize NN, loss, optimizer
+model = TabularNN(input_dim, output_dim)
+criterion = nn.CrossEntropyLoss()
+optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+
+# Train NN for a few epochs
+model.train()
+epochs = 30
+for epoch in range(epochs):
+    epoch_loss = 0
+    for xb, yb in train_loader:
+        optimizer.zero_grad()
+        preds = model(xb)
+        loss = criterion(preds, yb)
+        loss.backward()
+        optimizer.step()
+        epoch_loss += loss.item()
+    if (epoch+1) % 5 == 0:
+        print(f"Epoch {epoch+1}, Loss: {epoch_loss/len(train_loader):.4f}")
+
+# Get NN predicted probabilities as new feature
+# model.eval()
+with torch.no_grad():
+    train_nn_probs = torch.softmax(model(X_train_tensor), dim=1).numpy()
+    test_nn_probs = torch.softmax(model(X_test_tensor), dim=1).numpy()
+
+# Append NN predicted probabilities to original encoded features
+X_train_aug = np.hstack([X_train_enc, train_nn_probs])
+X_test_aug = np.hstack([X_test_enc, test_nn_probs])
+
+# -------------------------------
+# 6. Train Tree-Based Models on Augmented Data
+# -------------------------------
+cat_model = CatBoostClassifier(
+    iterations=300, learning_rate=0.05, depth=8,
+    loss_function="MultiClass", verbose=0, random_seed=42
+)
+
+xgb_model = XGBClassifier(
+    n_estimators=300, learning_rate=0.05, max_depth=6,
+    objective="multi:softmax", eval_metric="mlogloss", random_state=42
+)
+
+lgbm_model = LGBMClassifier(
+    n_estimators=300, learning_rate=0.05, max_depth=-1, random_state=42
+)
+
+base_models = [("CatBoost", cat_model), ("XGBoost", xgb_model), ("LightGBM", lgbm_model)]
+base_accuracies = []
+
+for name, model in base_models:
+    if name == "CatBoost":
+        model.fit(X_train_aug, y_train)
+        preds = model.predict(X_test_aug)
+    else:  # XGBoost and LightGBM
+        model.fit(X_train_aug, y_train)
+        preds = model.predict(X_test_aug)
+    acc = accuracy_score(y_test, preds)
+    base_accuracies.append(acc)
+    print(f"{name} Accuracy (with NN features): {acc:.4f}")
+
+# -------------------------------
+# 7. Hybrid Stacking Model
+# -------------------------------
+stacking_model = StackingClassifier(
+    estimators=[
+        ("catboost", cat_model),
+        ("xgboost", xgb_model),
+        ("lightgbm", lgbm_model)
+    ],
+    final_estimator=LogisticRegression(max_iter=1000),
+    passthrough=True,
+    cv=5,
+    n_jobs=-1
+)
+
+stacking_model.fit(X_train_aug, y_train)
+y_pred_hybrid = stacking_model.predict(X_test_aug)
+
+hybrid_acc = accuracy_score(y_test, y_pred_hybrid)
+print(f"\nHybrid Model Accuracy (Stacking with NN features): {hybrid_acc:.4f}")
+
+# Classification report with original labels
+y_pred_labels = le_target.inverse_transform(y_pred_hybrid)
+y_test_labels = le_target.inverse_transform(y_test)
+print("\nHybrid Model Classification Report:\n", classification_report(y_test_labels, y_pred_labels))
+
+# -------------------------------
+# 8. Accuracy Comparison Plot
+# -------------------------------
+all_accuracies = base_accuracies + [hybrid_acc]
+labels = ["CatBoost + NN", "XGBoost + NN", "LightGBM + NN", "Hybrid + NN"]
+
+plt.figure(figsize=(8,5))
+plt.bar(labels, all_accuracies, color=['skyblue','orange','green','red'])
+plt.ylabel("Accuracy")
+plt.title("Model Accuracy Comparison (with NN features)")
+plt.ylim(0,1)
+for i, v in enumerate(all_accuracies):
+    plt.text(i, v + 0.01, f"{v:.4f}", ha='center', fontweight='bold')
+plt.show()
